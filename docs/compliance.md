@@ -84,7 +84,7 @@ This is documented at the interface.
 
 ## Segregation of duties
 
-Three distinct roles, deliberately not collapsed:
+Four distinct roles, deliberately not collapsed:
 
 - **Factory owner.** Fees, pool class, global pause. Cannot approve investors
   once compliance is delegated.
@@ -92,6 +92,10 @@ Three distinct roles, deliberately not collapsed:
   or pause authority.
 - **Pool founder.** Draws and repays a specific pool. No authority over any
   other pool or over the factory.
+- **Pool creator.** Opens a pool for a named founder, and nothing else. Meant
+  for the automation that turns an approved investor's request into a pool
+  without a person signing. It never becomes founder, so it can never receive
+  or move investor funds. Unset until the owner appoints it.
 
 The separation exists because the key that must be reachable within minutes of a
 sanctions hit should not be the same key that can redirect fee revenue.

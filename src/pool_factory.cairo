@@ -66,6 +66,8 @@ pub mod PoolFactory {
         // Lender allowlist. Read by every pool on every deposit.
         lp_authorized: Map<ContractAddress, bool>,
         compliance_officer: ContractAddress,
+        // Who may open a pool for a named founder. Zero means nobody.
+        pool_creator: ContractAddress,
         // Pool registry
         pool_count: u64,
         pools: Map<u64, ContractAddress>,
@@ -85,6 +87,7 @@ pub mod PoolFactory {
         PoolClassHashUpdated: PoolClassHashUpdated,
         LpAuthorizationChanged: LpAuthorizationChanged,
         ComplianceOfficerChanged: ComplianceOfficerChanged,
+        PoolCreatorChanged: PoolCreatorChanged,
     }
 
     /// Emitted on every authorization change. Not telemetry: the off-chain
@@ -105,11 +108,21 @@ pub mod PoolFactory {
     }
 
     #[derive(Drop, starknet::Event)]
+    pub struct PoolCreatorChanged {
+        pub previous: ContractAddress,
+        pub current: ContractAddress,
+    }
+
+    #[derive(Drop, starknet::Event)]
     pub struct PoolCreated {
         #[key]
         pub pool_address: ContractAddress,
         #[key]
         pub founder: ContractAddress,
+        /// Who signed the creation. Equal to `founder` through `create_pool`;
+        /// the pool creator through `create_pool_for`. Recorded so the chain
+        /// says who opened a pool, not only who owns it.
+        pub created_by: ContractAddress,
         pub cap_amount: u256,
         pub rate_bps: u16,
         pub duration_days: u32,
@@ -191,45 +204,12 @@ pub mod PoolFactory {
             // Check not paused
             self.pausable.assert_not_paused();
 
+            // The caller founds the pool and pays the fee, as always.
             let caller = get_caller_address();
-            let timestamp = get_block_timestamp();
-
-            // Validate parameters
-            assert(cap_amount > 0, 'Cap amount must be positive');
-            assert(rate_bps > 0 && rate_bps <= 10000, 'Invalid rate');
-            assert(duration_days > 0, 'Duration must be positive');
-            assert(interval_days > 0 && interval_days <= duration_days, 'Invalid interval');
-            assert(funding_deadline > timestamp, 'Deadline must be in future');
-
-            // Calculate and collect creation fee
-            let creation_fee = self._calculate_creation_fee(cap_amount);
-            if creation_fee > 0 {
-                let usdc = IERC20Dispatcher { contract_address: self.usdc_address.read() };
-                let platform_wallet = self.platform_wallet.read();
-                let success = usdc.transfer_from(caller, platform_wallet, creation_fee);
-                assert(success, 'Fee transfer failed');
-            }
-
-            // Deploy new pool contract
-            let class_hash = self.credit_pool_class_hash.read();
-            let pool_count = self.pool_count.read();
-
-            // Create unique salt using Pedersen hash to prevent collisions
-            let salt: felt252 = pedersen(pool_count.into(), caller.into());
-
-            // Deploy with empty constructor data
-            let (pool_address, _) = deploy_syscall(class_hash, salt, array![].span(), false)
-                .unwrap_syscall();
-
-            // Initialize the pool
-            let pool = ICreditPoolDispatcher { contract_address: pool_address };
-            pool
-                .initialize(
-                    get_contract_address(),
+            self
+                ._deploy_pool(
                     caller,
-                    self.usdc_address.read(),
-                    self.platform_wallet.read(),
-                    self.repayment_fee_bps.read(),
+                    caller,
                     cap_amount,
                     rate_bps,
                     duration_days,
@@ -238,34 +218,42 @@ pub mod PoolFactory {
                     data_room_hash,
                     max_lenders_limit,
                     min_deposit_amount,
-                    // Always on for factory-created pools. A placement that can be
-                    // created without its eligibility gate is a placement that
-                    // will be, eventually, by accident.
-                    true,
-                );
+                )
+        }
 
-            // Register pool
-            self.pools.write(pool_count, pool_address);
-            self.is_valid_pool.write(pool_address, true);
-            self.pool_count.write(pool_count + 1);
+        fn create_pool_for(
+            ref self: ContractState,
+            founder: ContractAddress,
+            cap_amount: u256,
+            rate_bps: u16,
+            duration_days: u32,
+            interval_days: u32,
+            funding_deadline: u64,
+            data_room_hash: felt252,
+            max_lenders_limit: u32,
+            min_deposit_amount: u256,
+        ) -> ContractAddress {
+            // Same brake as create_pool: a paused factory issues nothing.
+            self.pausable.assert_not_paused();
+            self._assert_only_pool_creator();
+            // The pool's own initialize rejects a zero founder too, but failing
+            // here names the problem before a class is deployed for nothing.
+            assert(!founder.is_zero(), 'Invalid founder');
 
-            // Emit event
+            // The founder is whoever was named; the caller only pays the fee.
             self
-                .emit(
-                    PoolCreated {
-                        pool_address,
-                        founder: caller,
-                        cap_amount,
-                        rate_bps,
-                        duration_days,
-                        interval_days,
-                        funding_deadline,
-                        creation_fee,
-                        timestamp,
-                    },
-                );
-
-            pool_address
+                ._deploy_pool(
+                    founder,
+                    get_caller_address(),
+                    cap_amount,
+                    rate_bps,
+                    duration_days,
+                    interval_days,
+                    funding_deadline,
+                    data_room_hash,
+                    max_lenders_limit,
+                    min_deposit_amount,
+                )
         }
 
         fn set_pool_class_hash(ref self: ContractState, class_hash: ClassHash) {
@@ -391,6 +379,18 @@ pub mod PoolFactory {
             self.compliance_officer.read()
         }
 
+        fn set_pool_creator(ref self: ContractState, creator: ContractAddress) {
+            self.ownable.assert_only_owner();
+            // Zero is allowed on purpose: it is how the role is switched off.
+            let previous = self.pool_creator.read();
+            self.pool_creator.write(creator);
+            self.emit(PoolCreatorChanged { previous, current: creator });
+        }
+
+        fn get_pool_creator(self: @ContractState) -> ContractAddress {
+            self.pool_creator.read()
+        }
+
         fn get_repayment_fee_bps(self: @ContractState) -> u16 {
             self.repayment_fee_bps.read()
         }
@@ -414,6 +414,17 @@ pub mod PoolFactory {
             assert(caller == self.compliance_officer.read(), 'Not compliance officer');
         }
 
+        /// Two distinct messages on purpose. "No pool creator" is a factory
+        /// that was never configured, which is a deployment step somebody
+        /// skipped; "Not pool creator" is the wrong key signing, which is an
+        /// operations problem. Reading the same revert for both wastes an
+        /// afternoon.
+        fn _assert_only_pool_creator(self: @ContractState) {
+            let creator = self.pool_creator.read();
+            assert(!creator.is_zero(), 'No pool creator');
+            assert(get_caller_address() == creator, 'Not pool creator');
+        }
+
         fn _set_lp_authorization(ref self: ContractState, lp: ContractAddress, authorized: bool) {
             assert(!lp.is_zero(), 'Invalid lender address');
             self.lp_authorized.write(lp, authorized);
@@ -423,6 +434,107 @@ pub mod PoolFactory {
 
     #[generate_trait]
     impl InternalImpl of InternalTrait {
+        /// Validate, charge, deploy, initialize, register, emit. Shared by
+        /// `create_pool` and `create_pool_for` so the two paths cannot drift:
+        /// every rule a pool is created under is applied here or nowhere.
+        ///
+        /// `founder` is written into the pool and is the only address that can
+        /// later draw or repay it. `payer` is charged the creation fee and is
+        /// recorded as `created_by`. Through `create_pool` they are the same
+        /// address; through `create_pool_for` they never are meant to be.
+        fn _deploy_pool(
+            ref self: ContractState,
+            founder: ContractAddress,
+            payer: ContractAddress,
+            cap_amount: u256,
+            rate_bps: u16,
+            duration_days: u32,
+            interval_days: u32,
+            funding_deadline: u64,
+            data_room_hash: felt252,
+            max_lenders_limit: u32,
+            min_deposit_amount: u256,
+        ) -> ContractAddress {
+            let timestamp = get_block_timestamp();
+
+            // Validate parameters
+            assert(cap_amount > 0, 'Cap amount must be positive');
+            assert(rate_bps > 0 && rate_bps <= 10000, 'Invalid rate');
+            assert(duration_days > 0, 'Duration must be positive');
+            assert(interval_days > 0 && interval_days <= duration_days, 'Invalid interval');
+            assert(funding_deadline > timestamp, 'Deadline must be in future');
+
+            // Calculate and collect creation fee, from the payer and never
+            // from the founder: the founder may not have approved anything.
+            let creation_fee = self._calculate_creation_fee(cap_amount);
+            if creation_fee > 0 {
+                let usdc = IERC20Dispatcher { contract_address: self.usdc_address.read() };
+                let platform_wallet = self.platform_wallet.read();
+                let success = usdc.transfer_from(payer, platform_wallet, creation_fee);
+                assert(success, 'Fee transfer failed');
+            }
+
+            // Deploy new pool contract
+            let class_hash = self.credit_pool_class_hash.read();
+            let pool_count = self.pool_count.read();
+
+            // Create unique salt using Pedersen hash to prevent collisions.
+            // pool_count alone makes it unique; the founder is mixed in so
+            // the derivation stays what it was for every pool created so far.
+            let salt: felt252 = pedersen(pool_count.into(), founder.into());
+
+            // Deploy with empty constructor data
+            let (pool_address, _) = deploy_syscall(class_hash, salt, array![].span(), false)
+                .unwrap_syscall();
+
+            // Initialize the pool
+            let pool = ICreditPoolDispatcher { contract_address: pool_address };
+            pool
+                .initialize(
+                    get_contract_address(),
+                    founder,
+                    self.usdc_address.read(),
+                    self.platform_wallet.read(),
+                    self.repayment_fee_bps.read(),
+                    cap_amount,
+                    rate_bps,
+                    duration_days,
+                    interval_days,
+                    funding_deadline,
+                    data_room_hash,
+                    max_lenders_limit,
+                    min_deposit_amount,
+                    // Always on for factory-created pools. A placement that can be
+                    // created without its eligibility gate is a placement that
+                    // will be, eventually, by accident.
+                    true,
+                );
+
+            // Register pool
+            self.pools.write(pool_count, pool_address);
+            self.is_valid_pool.write(pool_address, true);
+            self.pool_count.write(pool_count + 1);
+
+            // Emit event
+            self
+                .emit(
+                    PoolCreated {
+                        pool_address,
+                        founder,
+                        created_by: payer,
+                        cap_amount,
+                        rate_bps,
+                        duration_days,
+                        interval_days,
+                        funding_deadline,
+                        creation_fee,
+                        timestamp,
+                    },
+                );
+
+            pool_address
+        }
+
         fn _calculate_creation_fee(self: @ContractState, cap_amount: u256) -> u256 {
             // Fee = min(cap, cap_amount * bps / 10000)
             let bps: u256 = self.creation_fee_bps.read().into();

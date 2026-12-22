@@ -112,6 +112,23 @@ a different person.
 | **Pool founder** | Draw the balance of *their* pool once, repay it, move it through its lifecycle | Touch another pool, the factory, or anyone's position. Set per pool at creation, as the caller of `create_pool` |
 | **Factory owner** | Set fees, set the pool class for future deployments, pause the factory, appoint the compliance officer, transfer ownership | Touch a deployed pool or any funds inside one |
 | **Compliance officer** | Authorize and revoke investors, individually or in batches of up to 50 | Change fees, the pool class, or the pause state. Cannot move funds |
+| **Pool creator** | Open a pool for a named founder through `create_pool_for`; pays the creation fee if there is one | Draw, repay or run any pool, including the ones it opened. No fee, class, pause or allowlist authority. Unset at deployment; the owner appoints it |
+
+### Why the pool creator is a third key
+
+`create_pool` makes the caller the founder, and the founder is the address
+`borrow` pays. So no server key could ever open pools for Roca: whatever
+signed the creation would own the money, and a key that owns the money does
+not belong on a server.
+
+`create_pool_for` splits the two. A key the owner appoints as **pool
+creator** opens the pool and names the founder; the founder runs it. The
+creator never becomes founder, is charged the creation fee itself, and holds
+no other authority. If it leaks, the attacker can deploy pools whose founder
+is whoever they name. They cannot draw, repay or change anything, the
+off-chain catalogue lists only the pools the app itself requested, and the
+owner can `pause_pool` what they made. The role is zero at deployment and
+zero means disabled, so a factory nobody configured has no such key at all.
 
 ### Why the compliance officer is separate from the owner
 
@@ -159,6 +176,7 @@ stating because only one of these keys can move money.
 | **Pool founder** | Funds owner (a 2-of-3 multisig) | **Yes** — `borrow()` transfers the entire pool balance to the founder |
 | **Factory owner** | Funds owner | No |
 | **Compliance officer** | Whitelist owner | No |
+| **Pool creator** | A server key, so the app can open pools without a signature | No. It opens pools whose founder is somebody else; `borrow()` pays that founder |
 
 The founder key is the one that must be a multisig. A single key that can call
 `borrow()` on a funded pool can take the whole placement in one transaction.
