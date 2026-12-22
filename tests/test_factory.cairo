@@ -8,6 +8,7 @@
 //! property under test is the cross-contract read on the deposit path. A mock
 //! would test the mock.
 
+use core::num::traits::Zero;
 use seedless_contracts::interfaces::i_credit_pool::{
     ICreditPoolDispatcher, ICreditPoolDispatcherTrait, PoolStatus,
 };
@@ -38,6 +39,9 @@ fn FOUNDER() -> ContractAddress {
 }
 fn PLATFORM() -> ContractAddress {
     contract_address_const::<'PLATFORM'>()
+}
+fn POOL_CREATOR() -> ContractAddress {
+    contract_address_const::<'POOL_CREATOR'>()
 }
 fn LENDER1() -> ContractAddress {
     contract_address_const::<'LENDER1'>()
@@ -630,4 +634,362 @@ fn test_lender_can_still_withdraw_after_collecting_interest() {
     start_cheat_caller_address(pool.contract_address, LENDER1());
     pool.withdraw();
     stop_cheat_caller_address(pool.contract_address);
+}
+
+
+// ============================================================================
+// Pool creator: opening a pool for somebody else
+// ============================================================================
+// `create_pool` makes the caller the founder, and the founder is the address
+// that `borrow` pays. That is why no server key could ever open pools for
+// Roca: whatever signed the creation would own the money. `create_pool_for`
+// splits the two. A `pool_creator` key opens the pool, a named founder owns
+// it, and the tests below are the proof that the creator never touches a
+// dollar of what it created.
+
+const TERMS_CAP: u256 = 10_000 * ONE_USDC;
+
+fn appoint_creator(factory: IPoolFactoryDispatcher, creator: ContractAddress) {
+    start_cheat_caller_address(factory.contract_address, OWNER());
+    factory.set_pool_creator(creator);
+    stop_cheat_caller_address(factory.contract_address);
+}
+
+/// `create_pool_for` as the configured creator, naming FOUNDER().
+fn create_pool_for_founder(
+    factory: IPoolFactoryDispatcher, caller: ContractAddress,
+) -> ICreditPoolDispatcher {
+    start_cheat_caller_address(factory.contract_address, caller);
+    let addr = factory
+        .create_pool_for(
+            FOUNDER(), TERMS_CAP, 1000, 365, 30, 30 * SECONDS_PER_DAY, 'DATA_ROOM_HASH', 1, 0,
+        );
+    stop_cheat_caller_address(factory.contract_address);
+    ICreditPoolDispatcher { contract_address: addr }
+}
+
+#[test]
+fn test_pool_creator_is_unset_at_deployment() {
+    // Fails closed, unlike compliance: a factory nobody configured has nobody
+    // who can open pools for others, rather than the owner by default.
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    assert(factory.get_pool_creator().is_zero(), 'Unset by default');
+}
+
+#[test]
+#[should_panic(expected: ('No pool creator',))]
+fn test_nobody_can_create_for_others_until_the_role_is_set() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    create_pool_for_founder(factory, STRANGER());
+}
+
+#[test]
+#[should_panic(expected: ('No pool creator',))]
+fn test_the_owner_is_not_the_creator_by_default_either() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    create_pool_for_founder(factory, OWNER());
+}
+
+#[test]
+fn test_owner_appoints_the_pool_creator() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    assert(factory.get_pool_creator() == POOL_CREATOR(), 'Appointed');
+}
+
+#[test]
+#[should_panic(expected: ('Caller is not the owner',))]
+fn test_stranger_cannot_appoint_the_pool_creator() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    start_cheat_caller_address(factory.contract_address, STRANGER());
+    factory.set_pool_creator(STRANGER());
+}
+
+#[test]
+#[should_panic(expected: ('Caller is not the owner',))]
+fn test_compliance_officer_cannot_appoint_the_pool_creator() {
+    // The roles do not escalate into each other.
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    start_cheat_caller_address(factory.contract_address, OWNER());
+    factory.set_compliance_officer(OFFICER());
+    stop_cheat_caller_address(factory.contract_address);
+    start_cheat_caller_address(factory.contract_address, OFFICER());
+    factory.set_pool_creator(OFFICER());
+}
+
+#[test]
+fn test_creator_opens_a_pool_whose_founder_is_someone_else() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+
+    let pool = create_pool_for_founder(factory, POOL_CREATOR());
+
+    assert(factory.is_valid_pool(pool.contract_address), 'Registered like any pool');
+    assert(factory.get_pool(0) == pool.contract_address, 'Reachable by index');
+    assert(factory.get_config().pool_count == 1, 'Counted');
+
+    let info = pool.get_pool_info();
+    assert(info.founder == FOUNDER(), 'Named founder, not caller');
+    assert(info.factory == factory.contract_address, 'Factory recorded');
+    assert(info.cap_amount == TERMS_CAP, 'Terms threaded through');
+    assert(pool.get_max_lenders_limit() == 1, 'Limit threaded through');
+    assert(pool.is_allowlist_enabled(), 'Gate still always on');
+}
+
+#[test]
+fn test_the_named_founder_runs_the_pool() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    let pool = create_pool_for_founder(factory, POOL_CREATOR());
+
+    start_cheat_caller_address(pool.contract_address, FOUNDER());
+    pool.activate();
+    stop_cheat_caller_address(pool.contract_address);
+    assert(pool.get_pool_info().status == PoolStatus::Active, 'Founder activated it');
+}
+
+#[test]
+#[should_panic(expected: ('Only founder',))]
+fn test_the_creator_cannot_run_the_pool_it_opened() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    let pool = create_pool_for_founder(factory, POOL_CREATOR());
+
+    start_cheat_caller_address(pool.contract_address, POOL_CREATOR());
+    pool.activate();
+}
+
+#[test]
+fn test_borrow_pays_the_founder_and_the_creator_gets_nothing() {
+    // The money test. Everything else in this section is scaffolding for it.
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    let pool = create_pool_for_founder(factory, POOL_CREATOR());
+
+    start_cheat_caller_address(pool.contract_address, FOUNDER());
+    pool.activate();
+    stop_cheat_caller_address(pool.contract_address);
+
+    start_cheat_caller_address(factory.contract_address, OWNER());
+    factory.set_lp_authorization(LENDER1(), true);
+    stop_cheat_caller_address(factory.contract_address);
+    try_deposit(usdc, pool, LENDER1(), 100 * ONE_USDC);
+
+    start_cheat_caller_address(pool.contract_address, FOUNDER());
+    pool.borrow();
+    stop_cheat_caller_address(pool.contract_address);
+
+    assert(usdc.balance_of(FOUNDER()) == 100 * ONE_USDC, 'Founder drew the balance');
+    assert(usdc.balance_of(POOL_CREATOR()) == 0, 'Creator never saw a dollar');
+}
+
+#[test]
+#[should_panic(expected: ('Only founder',))]
+fn test_the_creator_cannot_borrow_from_the_pool_it_opened() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    let pool = create_pool_for_founder(factory, POOL_CREATOR());
+
+    start_cheat_caller_address(pool.contract_address, FOUNDER());
+    pool.activate();
+    stop_cheat_caller_address(pool.contract_address);
+    start_cheat_caller_address(factory.contract_address, OWNER());
+    factory.set_lp_authorization(LENDER1(), true);
+    stop_cheat_caller_address(factory.contract_address);
+    try_deposit(usdc, pool, LENDER1(), 100 * ONE_USDC);
+
+    start_cheat_caller_address(pool.contract_address, POOL_CREATOR());
+    pool.borrow();
+}
+
+#[test]
+#[should_panic(expected: ('Not pool creator',))]
+fn test_owner_cannot_create_for_others_once_delegated() {
+    // Same shape as compliance: appointing somebody is a handover, not a copy.
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    create_pool_for_founder(factory, OWNER());
+}
+
+#[test]
+#[should_panic(expected: ('Not pool creator',))]
+fn test_compliance_officer_cannot_create_for_others() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    start_cheat_caller_address(factory.contract_address, OWNER());
+    factory.set_compliance_officer(OFFICER());
+    stop_cheat_caller_address(factory.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    create_pool_for_founder(factory, OFFICER());
+}
+
+#[test]
+#[should_panic(expected: ('Not pool creator',))]
+fn test_stranger_cannot_create_for_others() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    create_pool_for_founder(factory, STRANGER());
+}
+
+#[test]
+#[should_panic(expected: ('Not pool creator',))]
+fn test_rotating_the_creator_locks_the_old_key_out() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    create_pool_for_founder(factory, POOL_CREATOR());
+    appoint_creator(factory, STRANGER());
+    create_pool_for_founder(factory, POOL_CREATOR());
+}
+
+#[test]
+#[should_panic(expected: ('No pool creator',))]
+fn test_setting_the_creator_to_zero_switches_the_role_off() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    appoint_creator(factory, contract_address_const::<0>());
+    create_pool_for_founder(factory, POOL_CREATOR());
+}
+
+#[test]
+#[should_panic(expected: ('Invalid founder',))]
+fn test_a_zero_founder_is_refused() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    start_cheat_caller_address(factory.contract_address, POOL_CREATOR());
+    factory
+        .create_pool_for(
+            contract_address_const::<0>(),
+            TERMS_CAP,
+            1000,
+            365,
+            30,
+            30 * SECONDS_PER_DAY,
+            'DATA_ROOM_HASH',
+            1,
+            0,
+        );
+}
+
+#[test]
+#[should_panic(expected: ('Pausable: paused',))]
+fn test_a_paused_factory_refuses_create_pool_for() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    start_cheat_caller_address(factory.contract_address, OWNER());
+    factory.pause();
+    stop_cheat_caller_address(factory.contract_address);
+    create_pool_for_founder(factory, POOL_CREATOR());
+}
+
+#[test]
+#[should_panic(expected: ('Invalid rate',))]
+fn test_create_pool_for_validates_terms_like_create_pool() {
+    // One shared path. A rule that only the direct route enforced would be a
+    // rule the automated route could skip.
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    start_cheat_caller_address(factory.contract_address, POOL_CREATOR());
+    factory
+        .create_pool_for(
+            FOUNDER(), TERMS_CAP, 0, 365, 30, 30 * SECONDS_PER_DAY, 'DATA_ROOM_HASH', 1, 0,
+        );
+}
+
+#[test]
+fn test_the_creation_fee_is_charged_to_the_creator_not_the_founder() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+
+    // 1% of a 10,000 cap is 100 USDC, under the 199 ceiling.
+    start_cheat_caller_address(factory.contract_address, OWNER());
+    factory.set_fees(199_000_000, 100, 0);
+    stop_cheat_caller_address(factory.contract_address);
+
+    // Both hold money and both approved the factory. Only one should pay.
+    for who in array![POOL_CREATOR(), FOUNDER()] {
+        usdc.mint(who, 100 * ONE_USDC);
+        start_cheat_caller_address(usdc.contract_address, who);
+        usdc.approve(factory.contract_address, 100 * ONE_USDC);
+        stop_cheat_caller_address(usdc.contract_address);
+    }
+
+    create_pool_for_founder(factory, POOL_CREATOR());
+
+    assert(usdc.balance_of(POOL_CREATOR()) == 0, 'Creator paid the fee');
+    assert(usdc.balance_of(FOUNDER()) == 100 * ONE_USDC, 'Founder was not charged');
+    assert(usdc.balance_of(PLATFORM()) == 100 * ONE_USDC, 'Platform received it');
+}
+
+#[test]
+#[should_panic(expected: ('Insufficient allowance',))]
+fn test_a_creator_that_cannot_pay_the_fee_cannot_open_the_pool() {
+    // The founder's approval is never consulted, even when it would cover it.
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    start_cheat_caller_address(factory.contract_address, OWNER());
+    factory.set_fees(199_000_000, 100, 0);
+    stop_cheat_caller_address(factory.contract_address);
+
+    usdc.mint(FOUNDER(), 100 * ONE_USDC);
+    start_cheat_caller_address(usdc.contract_address, FOUNDER());
+    usdc.approve(factory.contract_address, 100 * ONE_USDC);
+    stop_cheat_caller_address(usdc.contract_address);
+
+    create_pool_for_founder(factory, POOL_CREATOR());
+}
+
+#[test]
+fn test_create_pool_still_makes_the_caller_founder() {
+    // The direct route is untouched by the new one.
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+    let pool = create_pool(factory, 25, 0);
+    assert(pool.get_pool_info().founder == FOUNDER(), 'Caller is founder');
+    assert(factory.get_config().pool_count == 1, 'Counted once');
+}
+
+#[test]
+fn test_pools_from_both_routes_share_the_registry_and_the_allowlist() {
+    let usdc = deploy_usdc();
+    let factory = deploy_factory(usdc.contract_address);
+    appoint_creator(factory, POOL_CREATOR());
+
+    let direct = create_pool(factory, 25, 0);
+    let delegated = create_pool_for_founder(factory, POOL_CREATOR());
+    start_cheat_caller_address(delegated.contract_address, FOUNDER());
+    delegated.activate();
+    stop_cheat_caller_address(delegated.contract_address);
+
+    assert(factory.get_config().pool_count == 2, 'Both counted');
+    assert(factory.get_pool(0) == direct.contract_address, 'Direct first');
+    assert(factory.get_pool(1) == delegated.contract_address, 'Delegated second');
+    assert(direct.contract_address != delegated.contract_address, 'Distinct addresses');
+
+    start_cheat_caller_address(factory.contract_address, OWNER());
+    factory.set_lp_authorization(LENDER1(), true);
+    stop_cheat_caller_address(factory.contract_address);
+    try_deposit(usdc, direct, LENDER1(), 50 * ONE_USDC);
+    try_deposit(usdc, delegated, LENDER1(), 50 * ONE_USDC);
+    assert(delegated.get_pool_info().total_deposited == 50 * ONE_USDC, 'Same gate, same base');
 }

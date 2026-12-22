@@ -40,6 +40,29 @@ pub trait IPoolFactory<TContractState> {
         min_deposit_amount: u256,
     ) -> ContractAddress;
 
+    /// Deploy a pool on behalf of `founder`. Pool creator only.
+    ///
+    /// Same terms, same validation and the same pool class as `create_pool`,
+    /// with one difference: the caller does not become founder, `founder`
+    /// does. The founder is the address `borrow` pays and the only one that
+    /// may `repay`, so this is what lets an automated key open pools without
+    /// ever being able to touch the money in them.
+    ///
+    /// The creation fee, when it is not zero, is charged to the CALLER. The
+    /// founder gave no approval and is not asked for one.
+    fn create_pool_for(
+        ref self: TContractState,
+        founder: ContractAddress,
+        cap_amount: u256,
+        rate_bps: u16,
+        duration_days: u32,
+        interval_days: u32,
+        funding_deadline: u64,
+        data_room_hash: felt252,
+        max_lenders_limit: u32,
+        min_deposit_amount: u256,
+    ) -> ContractAddress;
+
     /// Update the pool class hash for new deployments
     fn set_pool_class_hash(ref self: TContractState, class_hash: ClassHash);
 
@@ -107,6 +130,25 @@ pub trait IPoolFactory<TContractState> {
     /// within minutes of a sanctions hit should not also carry all of that.
     fn set_compliance_officer(ref self: TContractState, officer: ContractAddress);
     fn get_compliance_officer(self: @TContractState) -> ContractAddress;
+
+    // ---- Pool creator -------------------------------------------------------
+    //
+    // A third key, and the only one meant to live on a server. It can open a
+    // pool for a named founder and nothing else: no fees, no class hash, no
+    // pause, no allowlist, and no authority over any pool once it exists. If
+    // it leaks, the attacker can deploy pools whose founder is whoever they
+    // name; they cannot draw, repay or change anything, and the owner can
+    // `pause_pool` what they made.
+
+    /// Set the address allowed to call `create_pool_for`. Owner only.
+    ///
+    /// Zero at deployment and zero means disabled: nobody can open a pool for
+    /// somebody else until the owner says who. Passing zero again switches the
+    /// role off. Separate from the compliance officer on purpose: that key
+    /// decides who may invest, this one decides which pools exist, and a leak
+    /// of either should not hand over the other.
+    fn set_pool_creator(ref self: TContractState, creator: ContractAddress);
+    fn get_pool_creator(self: @TContractState) -> ContractAddress;
 
     /// Forwarders for the pool entrypoints that are gated on `caller == factory`.
     ///

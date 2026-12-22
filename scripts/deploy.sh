@@ -220,6 +220,14 @@ cat <<EOF
     factory class      $FACTORY_CLASS
     credit pool class  $CREDIT_POOL_CLASS
 
+  Two roles are unset on a fresh factory. The allowlist is empty too: it
+  lives on the factory, so every approved investor has to be authorized
+  again on this one before anyone can deposit.
+
+    ./scripts/set-compliance-officer.sh --factory $FACTORY_ADDRESS --officer 0x...
+    ./scripts/set-pool-creator.sh       --factory $FACTORY_ADDRESS --creator 0x...
+    ./scripts/authorize.sh ...
+
   Update the app, then REBUILD — NEXT_PUBLIC_* is inlined at build time, so a
   redeploy of the existing build keeps the old address:
 

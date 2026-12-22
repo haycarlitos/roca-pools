@@ -66,8 +66,20 @@ fn deploy_pool() -> ICreditPoolDispatcher {
 fn init_pool(pool: ICreditPoolDispatcher, usdc: ContractAddress) {
     pool
         .initialize(
-            FACTORY(), FOUNDER(), usdc, PLATFORM(), 0, 100_000 * ONE_USDC, 1000, 365, 30,
-            30 * DAY, 'HASH', 100, 0, false,
+            FACTORY(),
+            FOUNDER(),
+            usdc,
+            PLATFORM(),
+            0,
+            100_000 * ONE_USDC,
+            1000,
+            365,
+            30,
+            30 * DAY,
+            'HASH',
+            100,
+            0,
+            false,
         );
 }
 
@@ -171,7 +183,9 @@ fn test_view_does_not_revert_after_full_withdrawal_past_principal() {
     repay_as(usdc, pool, 1_100 * ONE_USDC);
     withdraw_as(pool, L1());
     let p = pool.get_position(L1());
-    assert(p.withdrawn == 1_100 * ONE_USDC && p.withdrawn > p.deposited, 'withdrawn past principal');
+    assert(
+        p.withdrawn == 1_100 * ONE_USDC && p.withdrawn > p.deposited, 'withdrawn past principal',
+    );
 
     // Pre-fix, this view call panics because max_principal = 1000 - 1100
     // underflows. It must return cleanly with everything owed = 0.

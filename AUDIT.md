@@ -118,6 +118,18 @@ them were never written down before, and one of those turned out to be false.
 17. `verify_loan_inclusion` returns false for an unanchored batch rather than
     reverting.
 
+**Creation**
+
+18. `create_pool_for` is callable only by `pool_creator`, which is zero at
+    deployment and means disabled. Neither the owner nor the compliance
+    officer can call it unless they are also the appointed creator.
+19. Through `create_pool_for` the caller never becomes founder: the named
+    founder is the only address `borrow` pays and the only one that can
+    `repay`, `activate` or `cancel`. The creation fee, when non-zero, is
+    charged to the caller and never to the founder. Both routes share one
+    validation, deployment and registration path (`_deploy_pool`), so no term
+    rule can hold on one route and not the other.
+
 ## Known Issues
 
 ### Withdrawal underflow after a lender collects interest — FIXED
